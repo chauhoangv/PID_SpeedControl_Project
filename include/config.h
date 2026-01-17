@@ -57,4 +57,7 @@ typedef struct {
   int pid_output_pwm_final;
 } SensorData;
 
+// --- MẪU LỌC TỐC ĐÔ ---
+#define SPEED_SIZE 5 
+
 #endif

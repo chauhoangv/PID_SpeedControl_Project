@@ -7,6 +7,10 @@
 #include <esp_attr.h>    
 #include <string.h> 
 #include "config.h"
+#include "interrupt_speed.h"
+#include "calculate_speed.h"
+#include "pid.h"
+#include "speed_filter.h"
 
 // ======================================
 // I. CẤU HÌNH PHẦN CỨNG & THAM SỐ CHUNG (config.h)
@@ -16,17 +20,10 @@
 // II. KHAI BÁO BIẾN 
 // ====================
 
-// ---  BIẾN TÍNH TỐC ĐỘ ---
-hw_timer_t *timer = NULL; 
-volatile int16_t N_counter = 0;             
-volatile uint32_t time_first_ticks = 0;    
-volatile uint32_t time_last_ticks = 0;     
-volatile bool first_edge_detected = false; 
 volatile bool tw_period_complete = false;  
 float final_rpm = 0.0;      
 
-// ---  BIẾN LỌC TỐC ĐỘ ---
-#define SPEED_SIZE 5       
+// ---  BIẾN LỌC TỐC ĐỘ ---  
 float rpm_samples[SPEED_SIZE]; 
 int sample_index = 0;   
 
@@ -70,70 +67,15 @@ SensorData dataPacket;
 
 void IRAM_ATTR onTimer() { tw_period_complete = true; }
 
-// ---  1. NGẮT TÍNH TỐC ĐỘ, ĐẾM CẠNH XUNG ---
-void IRAM_ATTR encoder_isr() {
-    uint32_t current_time_ticks = (uint32_t)timerRead(timer); 
-    if (!first_edge_detected) { time_first_ticks = current_time_ticks; first_edge_detected = true; }
-    time_last_ticks = current_time_ticks;
-    N_counter++;
-}
+// ---  1. NGẮT TÍNH TỐC ĐỘ, ĐẾM CẠNH XUNG --- (interrupt_speed.cpp)
 
-// ---  2. TÍNH TỐC ĐỘ ---
-float calculate_speed() {
-    noInterrupts();
-    int16_t N = N_counter; uint32_t first = time_first_ticks; uint32_t last = time_last_ticks;
-    N_counter = 0; first_edge_detected = false;
-    interrupts();
-    uint32_t period_ticks = 0; float current_rpm = 0.0;
-    if (N > 1) {
-        period_ticks = (last < first) ? (TIMER_TOP_VALUE - first + last) : (last - first);
-        if (period_ticks > 0) {
-            float T0 = (float)period_ticks * TIMER_RESOLUTION_S;
-            current_rpm = (float)fabs(N - 1) * 60.0 / (T0 * (float)NE_PULSES);
-            if (current_rpm < 10.0) current_rpm = 0.0; 
-        }
-    }
-    return current_rpm;
-}
+// ---  2. TÍNH TỐC ĐỘ --- (calculate_speed.cpp)
 
-// ---  3. HÀM PID ---
-int calculate_pid_output(double Kp, double Ki, double Kd, double set_speed, float actual_speed, double &e_prev, double &e_integral) {
-    double set_speed_norm = set_speed / MAX_SPEED_RPM;
-    double actual_speed_norm = (double)actual_speed / MAX_SPEED_RPM;
-    double e = set_speed_norm - actual_speed_norm;
-    e_current = e; 
+// ---  3. HÀM PID --- (pid.cpp)
 
-    if (set_speed <= 0.0) {
-        e_integral = 0.0; e_prev = 0.0; current_output_float = 0.0;
-        return max_10bit; 
-    }
-    
-    e_integral += e; 
-    if (e_integral * Ki > 1.0) e_integral = 1.0 / Ki;
-    if (e_integral * Ki < 0.0) e_integral = 0.0;
+// ---  4. BỘ LỌC TỐC ĐỘ --- (speed_filter.cpp)
 
-    double e_derivative_rate = (e - e_prev) / PID_DT;
-    e_derivative_rate_global = e_derivative_rate;
-    
-    double output_norm = (Kp * e) + (Ki * e_integral) + (Kd * e_derivative_rate); 
-    if (output_norm > 1.0) output_norm = 1.0;
-    if (output_norm < 0.0) output_norm = 0.0;
-    
-    current_output_float = output_norm; 
-    e_prev = e;
 
-    double output_pwm_raw = PWM_MIN + (output_norm * (PWM_MAX - PWM_MIN));
-    return max_10bit - (int)round(output_pwm_raw); 
-}
-
-// ---  4. BỘ LỌC TỐC ĐỘ ---
-float calculate_moving_average(float new_rpm) {
-    rpm_samples[sample_index] = new_rpm;
-    sample_index = (sample_index + 1) % SPEED_SIZE;
-    float sum = 0.0;
-    for (int i = 0; i < SPEED_SIZE; i++) sum += rpm_samples[i];
-    return sum / (float)SPEED_SIZE;
-}
 
 // ====================
 // IV. SETUP VÀ LOOP
@@ -173,7 +115,7 @@ void setup() {
 void loop() {
   if (tw_period_complete) {
     digitalWrite(PIN_CYCLE, !digitalRead(PIN_CYCLE));
-    // --- NHẬN DỮ LIỆU LABVIEW ---
+    // --- 1. NHẬN DỮ LIỆU LABVIEW ---
         if (Serial.available() >= PID_DATA_SIZE) {
             size_t bytesRead = Serial.readBytes(receiveBuffer, PID_DATA_SIZE);
             if (bytesRead == PID_DATA_SIZE) {
@@ -193,7 +135,7 @@ void loop() {
             }
         }
         
-        // --- TÍNH TOÁN ---
+        // --- 2. TÍNH TOÁN ---
         float raw_rpm = calculate_speed(); 
         final_rpm = calculate_moving_average(raw_rpm); 
         //potValue = analogRead(potPin);  //dành cho biến trở real trong test cũ, ko sử dụng nữa
@@ -201,7 +143,7 @@ void loop() {
         analogOutRaw = analogRead(analogOutReadPin);
         outputVoltage = (analogOutRaw * 0.000770) + 0.126775;
         
-        // --- SO SÁNH CHỌN BỘ PID VÀ CHÂN PWM ĐỂ XUẤT XUNG ---
+        // --- 3. SO SÁNH CHỌN BỘ PID VÀ CHÂN PWM ĐỂ XUẤT XUNG ---
         if (receivedSetSpeed > 0) {
             internalSetSpeed = receivedSetSpeed;
             // Tính toán cho bộ 1 (Chân 27)
@@ -219,7 +161,7 @@ void loop() {
 
         ledcWrite(ledChannelPotPwm, internalPotRaw);
 
-        // --- GỬI DỮ LIỆU HỒI TIẾP  ---
+        // --- 4.GỬI DỮ LIỆU HỒI TIẾP  ---
         dataPacket.set_speed_feedback = (float)internalSetSpeed; 
         dataPacket.pid_error = (float)e_current; 
         dataPacket.pid_integral = (float)((receivedSetSpeed > 0) ? e_integral1 : e_integral2);
